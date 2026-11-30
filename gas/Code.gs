@@ -96,6 +96,7 @@ var FIELDS = [
   {"key":"cashless","label":"使用できるキャッシュレス決済","type":"check","scope":"all","sec":"s4","req":true,"options":["PayPay","クレジットカード","交通系IC","その他"]},
   {"key":"cashlessOther","label":"使用できるキャッシュレス決済（その他）","type":"text","scope":"all","sec":"s4","req":true,"when":{"key":"cashless","has":"その他"}},
   {"key":"history","label":"主な出店実績","type":"area","scope":"all","sec":"s4","req":false},
+  {"key":"past2026","label":"2026年のシンフォニックスターマインへの出店","type":"select","scope":"all","sec":"s4","req":true,"options":["出店した","エントリーしたが、出店できなかった","エントリーしていない"]},
   {"key":"pr","label":"店舗のPR文","type":"area","scope":"all","sec":"s4","req":false},
   {"key":"file_menu_photo","label":"メインメニューの写真","type":"file","scope":"all","sec":"s4","req":true},
   {"key":"file_pl","label":"PL保険証の写し","type":"file","scope":"all","sec":"s4","req":true},

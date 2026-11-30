@@ -195,7 +195,7 @@ const consentTexts = (car) => CONSENTS.filter((c) => car || c.scope !== 'car').m
 const base = () => ({
   company: '株式会社テスト', shop: 'テスト食堂', rep: '代表 太郎', contact: '担当 花子', zip: '525-0001', pref: '滋賀県', city: '草津市', addr: '烏丸町1-1 ビル101',
   tel: '077-000-0000', email: 'test@example.com', invoiceTo: '株式会社テスト', invoiceNo: '', dayMobile: '090-0000-0000',
-  item1Name: 'からあげ', item1Price: '600円', item2Name: 'ポテト', item2Price: '400円', moreItems: '', staff: '2', cashless: ['PayPay'], cashlessOther: '', history: '', pr: '', inquiry: ''
+  item1Name: 'からあげ', item1Price: '600円', item2Name: 'ポテト', item2Price: '400円', moreItems: '', staff: '2', cashless: ['PayPay'], cashlessOther: '', history: '', past2026: 'エントリーしたが、出店できなかった', pr: '', inquiry: ''
 });
 const carData = (o = {}) => ({ ...base(), type: 'キッチンカー', carLen: '5.2', carWid: '1.9', carHei: '2.8', carPlate: '滋賀 800 さ 12-34', genUse: '持ち込む', genKva: '2.8', genFuel: 'ガソリン', genFuelOther: '', carLpg: '使う', carExtra: 'なし', consents: consentTexts(true), ...o });
 const tentData = (o = {}) => ({ ...base(), type: 'テント（半張り）', menuProcess: '唐揚げ … 揚げて提供', fire: '使う', tentLpg: '使わない', tentCars: '1台', tentCarKinds: ['トラック'], consents: consentTexts(false), ...o });
@@ -715,7 +715,7 @@ test('index.html と Code.gs の質問定義（キー・文言・選択肢・必
     if (c.items) assert.deepEqual(s.items, c.items.map((x) => ({ text: x.text, scope: x.scope || 'all' })));
   }
   assert.equal(schema.sections.map((s) => s.title).join('|'), '出店者情報|キッチンカーの情報|テント（半張り）の情報|出店内容');
-  assert.equal(client.length, 47);
+  assert.equal(client.length, 48);
   assert.equal(env.run('FIELDS.filter(f => f.type === "file").length'), 6);
   assert.equal(env.run('SECTION_TITLES.s2'), 'キッチンカーの情報');
   assert.deepEqual(client.filter((f) => f.type === 'file').map((f) => f.key), ['file_car_photo', 'file_car_layout', 'file_car_permit', 'file_tent_photo', 'file_menu_photo', 'file_pl']);
