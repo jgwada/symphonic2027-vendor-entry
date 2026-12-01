@@ -121,7 +121,7 @@ function makeEnv(opt = {}) {
     tryLock() { if (hooks.locked) return false; hooks.locked = true; return true; },
     releaseLock() { hooks.locked = false; hooks.events.push('unlock'); } }) };
   const fetchLog = [];
-  const behavior = { verifyOk: (tok) => /^idt:/.test(tok), pushStatus: 200, botId: 'Ubotself', profile: (uid) => ({ status: 200, displayName: '表示名 ' + uid }), replyStatus: 200 };
+  const behavior = { verifyOk: (tok) => /^idt:/.test(tok), pushStatus: 200, botId: 'Ubotself', profile: (uid) => ({ status: 200, displayName: '表示名 ' + uid }), replyStatus: 200, ai: () => ({ status: 200, input: { store: '', rep: '' } }) };
   const UrlFetchApp = {
     fetch(url, o) {
       fetchLog.push({ url, o });
@@ -138,7 +138,10 @@ function makeEnv(opt = {}) {
         const p = behavior.profile(decodeURIComponent(url.split('/profile/')[1]));
         return { getResponseCode: () => p.status, getContentText: () => JSON.stringify(p.status === 200 ? { displayName: p.displayName } : { message: 'Not found' }) };
       }
-      if (false) return { getResponseCode: () => 200, getContentText: () => '{}' };
+      if (url === 'https://api.anthropic.com/v1/messages') {
+        const a = behavior.ai(JSON.parse(o.payload), o.headers);
+        return { getResponseCode: () => a.status, getContentText: () => JSON.stringify(a.status === 200 ? { content: [{ type: 'tool_use', name: 'record', input: a.input }] } : { error: { type: 'overloaded_error' } }) };
+      }
       throw new Error('想定外の外部接続: ' + url);
     }
   };
@@ -1034,7 +1037,7 @@ const greetTab = (env) => env.sheets.get(env.props.get('SHEET_ID')).tabs.find((t
 test('Webhook：初回「応募フォーム」→ ask・waiting／次のテキスト→ 名乗りに1行・done・案内／もう一度→ 案内だけ', () => {
   const env = makeEnv();
   assert.ok(greetTab(env), 'setup() が「名乗り」タブを作る');
-  assert.deepEqual([1, 2, 3, 4].map((c) => greetTab(env).cell(1, c)), ['日時', 'LINEユーザーID', 'LINE表示名', '送られた文']);
+  assert.deepEqual([1, 2, 3, 4, 5, 6].map((c) => greetTab(env).cell(1, c)), ['日時', 'LINEユーザーID', 'LINE表示名', '送られた文', '店舗名', '代表者名']);
   hook(env, [msgEv('Ug1', ' 応募フォーム\n', 'e1')]);
   assert.deepEqual(env.replies().map((r) => r.messages[0].text), ['お手数をおかけして申し訳ございませんが、出店店舗名と代表者名を送付してください。送付いただき次第、応募フォームのリンクをお送りいたします。']);
   assert.equal(env.replies()[0].replyToken, 'rt-e1');
@@ -1058,6 +1061,36 @@ test('Webhook：初回「応募フォーム」→ ask・waiting／次のテキ�
   hook(env, [msgEv('Ug2', '応募フォーム', 'f1'), msgEv('Ug2', '応募フォーム', 'f2')]);
   assert.deepEqual(env.replies().slice(3).map((r) => r.messages[0].text), ['お手数をおかけして申し訳ございませんが、出店店舗名と代表者名を送付してください。送付いただき次第、応募フォームのリンクをお送りいたします。', 'お手数をおかけして申し訳ございませんが、出店店舗名と代表者名を送付してください。送付いただき次第、応募フォームのリンクをお送りいたします。']);
   assert.equal(env.props.get('greet:Ug2'), 'waiting');
+});
+
+test('名乗りの文から店舗名・代表者名を AI で抜き出して「名乗り」に書く（返信が先・鍵なし／失敗／行が動いたら空欄のまま）', () => {
+  const env = makeEnv();
+  env.props.set('ANTHROPIC_API_KEY', 'sk-test');
+  let sent = null;
+  env.behavior.ai = (body, headers) => { sent = { body, headers }; return { status: 200, input: { store: '=おいしい食堂\n', rep: ' 山田 太郎 ' } }; };
+  hook(env, [msgEv('Ua1', '応募フォーム', 'n1')]);
+  assert.equal(sent, null, '名前を聞くだけのときは AI を呼ばない');
+  hook(env, [msgEv('Ua1', 'お世話になります。おいしい食堂の山田太郎です。よろしくお願いします。', 'n2')]);
+  const t = greetTab(env);
+  assert.equal(t.cell(2, 5), '=おいしい食堂'); assert.equal(t.cell(2, 6), '山田 太郎'); assert.equal(t.formulas.length, 0);
+  assert.equal(sent.headers['x-api-key'], 'sk-test'); assert.equal(sent.body.model, 'claude-haiku-5-5');
+  assert.equal(sent.body.messages[0].content, 'お世話になります。おいしい食堂の山田太郎です。よろしくお願いします。');
+  const urls = env.fetchLog.map((f) => f.url);
+  assert.ok(urls.lastIndexOf('https://api.line.me/v2/bot/message/reply') < urls.lastIndexOf('https://api.anthropic.com/v1/messages'), '返信を先に送る');
+  // AI が失敗しても返信は届き、列は空欄
+  env.behavior.ai = () => ({ status: 529 });
+  hook(env, [msgEv('Ua2', '応募フォーム', 'n3'), msgEv('Ua2', '焼きそば屋 佐藤', 'n4')]);
+  assert.equal(t.cell(3, 4), '焼きそば屋 佐藤'); assert.equal(t.cell(3, 5), ''); assert.equal(env.replies().at(-1).messages[0].text, 'ありがとうございます。' + LINK);
+  // 鍵が無ければ AI を呼ばない
+  env.props.delete('ANTHROPIC_API_KEY'); sent = null;
+  env.behavior.ai = (body, headers) => { sent = { body, headers }; return { status: 200, input: { store: 'x', rep: 'y' } }; };
+  hook(env, [msgEv('Ua3', '応募フォーム', 'n5'), msgEv('Ua3', 'たこ焼き 鈴木', 'n6')]);
+  assert.equal(sent, null); assert.equal(t.cell(4, 5), '');
+  // AI を待つ間に行が書き換わっていたら、別の人の行には書かない
+  env.props.set('ANTHROPIC_API_KEY', 'sk-test');
+  env.behavior.ai = () => { t.getRange(5, 2).setValue('Uother'); return { status: 200, input: { store: 'z', rep: 'w' } }; };
+  hook(env, [msgEv('Ua4', '応募フォーム', 'n7'), msgEv('Ua4', 'クレープ 高橋', 'n8')]);
+  assert.equal(t.cell(5, 5), ''); assert.equal(t.cell(5, 6), '');
 });
 
 test('Webhook：応募済みの人の「応募フォーム」→ 案内だけ（状態も行も作らない）', () => {
