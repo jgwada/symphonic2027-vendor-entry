@@ -1036,7 +1036,7 @@ test('Webhook：初回「応募フォーム」→ ask・waiting／次のテキ�
   assert.ok(greetTab(env), 'setup() が「名乗り」タブを作る');
   assert.deepEqual([1, 2, 3, 4].map((c) => greetTab(env).cell(1, c)), ['日時', 'LINEユーザーID', 'LINE表示名', '送られた文']);
   hook(env, [msgEv('Ug1', ' 応募フォーム\n', 'e1')]);
-  assert.deepEqual(env.replies().map((r) => r.messages[0].text), ['店舗名と代表者名を送ってください。']);
+  assert.deepEqual(env.replies().map((r) => r.messages[0].text), ['お手数をおかけして申し訳ございませんが、出店店舗名と代表者名を送付してください。送付いただき次第、応募フォームのリンクをお送りいたします。']);
   assert.equal(env.replies()[0].replyToken, 'rt-e1');
   assert.equal(env.props.get('greet:Ug1'), 'waiting');
   assert.equal(greetTab(env).lastRow, 1);
@@ -1056,7 +1056,7 @@ test('Webhook：初回「応募フォーム」→ ask・waiting／次のテキ�
   assert.equal(env.fetchLog.filter((x) => x.url.endsWith('/message/reply')).every((x) => x.o.headers.Authorization === 'Bearer tok-secret-xyz'), true);
   // 名乗り待ちのまま「応募フォーム」をもう一度 → ask をもう一度
   hook(env, [msgEv('Ug2', '応募フォーム', 'f1'), msgEv('Ug2', '応募フォーム', 'f2')]);
-  assert.deepEqual(env.replies().slice(3).map((r) => r.messages[0].text), ['店舗名と代表者名を送ってください。', '店舗名と代表者名を送ってください。']);
+  assert.deepEqual(env.replies().slice(3).map((r) => r.messages[0].text), ['お手数をおかけして申し訳ございませんが、出店店舗名と代表者名を送付してください。送付いただき次第、応募フォームのリンクをお送りいたします。', 'お手数をおかけして申し訳ございませんが、出店店舗名と代表者名を送付してください。送付いただき次第、応募フォームのリンクをお送りいたします。']);
   assert.equal(env.props.get('greet:Ug2'), 'waiting');
 });
 
