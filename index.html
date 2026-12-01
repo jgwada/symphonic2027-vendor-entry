@@ -22,6 +22,7 @@ body{margin:0;background:var(--bg);color:#1b2530;font:400 15px/1.7 "Noto Sans JP
 .msg .small{font-size:13px;color:var(--sub)}
 .intro{margin:20px 0 8px}
 .intro p{margin:0 0 6px}
+.intro .rule{margin-top:12px;font-weight:600}
 .banner{margin:20px 0 0;padding:12px 14px;border:1px solid var(--lake);border-radius:8px}
 .banner p{margin:0}
 .banner .rno{font-weight:700;margin-top:4px}
@@ -369,7 +370,8 @@ function intro(st) {
     el('p', { text: '■ 主催：Biwako Live Art Association' }),
     el('p', { text: '■ 応募締切：' + st.deadlineText }),
     el('p', { text: '■ 選考結果：' + st.resultDateText + '中に公式LINEでご連絡します。' }),
-    el('p', { text: '出店料・出店条件は、募集要項をご確認ください。' }));
+    el('p', { text: '出店料・出店条件は、募集要項をご確認ください。' }),
+    el('p', { class: 'rule', text: 'ご応募は、LINEアカウント1つにつき1店舗です。複数の店舗で出店をご希望の場合は、店舗ごとに責任者の方を決めていただき、それぞれの責任者の方のLINEアカウントからご応募ください。' }));
 }
 function badge(f) { return el('span', { class: 'badge ' + (f.req ? 'req' : 'opt'), text: f.req ? '必須' : '任意' }); }
 function noteEl(f) { return f.note ? el('p', { class: 'note', text: f.note }) : null; }
@@ -457,7 +459,7 @@ function renderForm(st) {
   const errbox = el('div', { class: 'errbox', id: 'errbox', hidden: true, role: 'alert' });
   const btn = el('button', { type: 'submit', class: 'btn', id: 'submitBtn', text: S.mode === 'update' ? '変更を保存する' : '応募する' });
   const tail = S.readonly ? null : el('div', { class: 'submit' }, errbox, btn,
-    el('p', { class: 'note', text: 'ご応募は、LINEアカウント1つにつき1回までです。送信後も' + st.deadlineText + 'まで、このフォームを開き直すと内容の確認・変更ができます。' }));
+    el('p', { class: 'note', text: 'ご応募は、LINEアカウント1つにつき1店舗です。送信後も' + st.deadlineText + 'まで、このフォームを開き直すと内容の確認・変更ができます。' }));
   if (S.readonly) { all.disabled = true; }
   add(form, tail);
   form.addEventListener('submit', function (ev) { ev.preventDefault(); onSubmit(); });
