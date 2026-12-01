@@ -93,6 +93,8 @@ function makeEnv(opt = {}) {
     tab.getRange = rangeOf;
     tab.getLastRow = () => tab.lastRow;
     tab.getLastColumn = () => tab.lastCol;
+    tab.getMaxRows = () => 1000;
+    tab.appendRow = (vals) => { rangeOf(tab.lastRow + 1, 1, 1, vals.length).setValues([vals]); return tab; };
     tab.setFrozenRows = (n) => { tab.frozen = n; };
     tab.setName = (n) => { tab.name = n; };
     tab.getName = () => tab.name;
@@ -1150,6 +1152,29 @@ test('Webhook：「=」「+」始まりの名乗りも表示名も文字のま�
   env.props.delete('SHEET_ID');
   hook(env, [msgEv('Uf3', '店舗です', 'x6')]);
   assert.equal(env.props.get('greet:Uf3'), 'waiting', '書けなかったので done にしない');
+});
+
+test('アクセス：フォームを開く・送信・LINE の出来事を「アクセス」タブに種類と時刻だけ残す（本文は残さない）', () => {
+  const env = makeEnv();
+  const tab = () => env.sheets.get(env.props.get('SHEET_ID')).tabs.find((t) => t.name === 'アクセス');
+  assert.equal(env.call({ action: 'status', ...env.as('Uacc') }).ok, true);
+  assert.equal(submit(env, 'Uacc', 'new', tentData(), { ...NOFILES, ...tentFiles(env, 'Uacc') }).ok, true);
+  env.call({ action: 'status' }); // 本人確認できない
+  hook(env, [msgEv('Uacc', '応募フォーム', 'x1'), msgEv('Uacc', '=秘密の本文', 'x2'), { type: 'follow', source: { type: 'user', userId: 'Unew' } }]);
+  hook(env, [msgEv('Uacc', '応募フォーム', 'x3')], 'Uotherbot'); // 他の公式LINE宛ては残さない
+  const t = tab();
+  assert.ok(t, 'アクセスタブができる'); assert.equal(t.frozen, 1);
+  const rows = []; for (let r = 1; r <= t.lastRow; r++) rows.push([2, 3, 4].map((c) => t.cell(r, c)));
+  const kinds = rows.map((r) => r[0]);
+  assert.deepEqual(rows[0], ['種類', '結果', 'LINEユーザーID']);
+  assert.equal(kinds.filter((k) => k === 'フォームを開いた').length, 2);
+  assert.ok(rows.some((r) => r[0] === 'フォームを開いた' && r[1] === '未応募' && r[2] === 'Uacc'));
+  assert.ok(rows.some((r) => r[0] === 'フォームを開いた' && r[1] === 'エラー：unauthorized' && r[2] === ''));
+  assert.ok(rows.some((r) => r[0] === '送信した' && /^新規：/.test(r[1])));
+  assert.ok(kinds.includes('写真・資料を上げた'));
+  assert.deepEqual(kinds.filter((k) => k.startsWith('LINE')), ['LINE：「応募フォーム」を押した', 'LINE：メッセージ', 'LINE：友だち追加']);
+  assert.ok(!rows.flat().some((v) => String(v).includes('秘密')), 'メッセージ本文は残さない');
+  assert.equal(t.formulas.length, 0);
 });
 
 test('Webhook でも action API でもない壊れた本文は既存どおり／events が配列でなければ既存の経路', () => {

@@ -31,6 +31,8 @@ var GREET_TRIGGER = '応募フォーム';
 var GREET_ASK = '店舗名と代表者名を送ってください。';
 var GREET_THANKS = 'ありがとうございます。下記のリンクから応募フォームにお進みください。';
 var GREET_LINK = '下記のリンクから応募フォームにお進みください。';
+var ACCESS_SHEET_NAME = 'アクセス';
+var ACCESS_HEADERS = ['日時', '種類', '結果', 'LINEユーザーID'];
 var WEBHOOK_DEDUPE_SEC = 6 * 60 * 60;
 var MAX_TEXT = 2000;
 var MAX_FILE_BYTES = 10 * 1024 * 1024;
@@ -156,9 +158,16 @@ function doPost(e) {
   return out_(handle_(body));
 }
 function handle_(body) {
+  var ctx = { who: null };
+  var res = handleAction_(body, ctx);
+  logFormAccess_(body, ctx.who, res);
+  return res;
+}
+function handleAction_(body, ctx) {
   try {
     if (!body || typeof body !== 'object' || Array.isArray(body)) return err_('badRequest', 'リクエストの形式が正しくありません。');
     var who = identify_(body);
+    ctx.who = who;
     if (!who) return err_('unauthorized', '本人確認に失敗しました。このページを開き直してください。');
     switch (body.action) {
       case 'status': return actionStatus_(who);
@@ -890,6 +899,45 @@ function sendLine_(who, text) {
   }
 }
 
+/* ===== アクセス記録（「アクセス」タブ。種類と時刻だけで、入力内容・メッセージ本文は残さない） ===== */
+function writeAccess_(kind, result, uid) {
+  try {
+    var ss = SpreadsheetApp.openById(prop_('SHEET_ID'));
+    var sh = ss.getSheetByName(ACCESS_SHEET_NAME);
+    if (!sh) {
+      sh = ss.insertSheet(ACCESS_SHEET_NAME);
+      sh.getRange(1, 1, sh.getMaxRows(), ACCESS_HEADERS.length).setNumberFormat('@');
+      sh.getRange(1, 1, 1, ACCESS_HEADERS.length).setValues([ACCESS_HEADERS]);
+      sh.setFrozenRows(1);
+    }
+    sh.appendRow([nowText_(), kind, result, uid || ''].map(sheetText_));
+  } catch (x) {
+    Logger.log('access log error: ' + (x && x.message)); // 記録に失敗しても受付は止めない
+  }
+}
+function logFormAccess_(body, who, res) {
+  var action = body && typeof body === 'object' ? body.action : '';
+  var kind = { status: 'フォームを開いた', upload: '写真・資料を上げた', submit: '送信した' }[action] || 'フォーム（不明な操作）';
+  var result;
+  if (!res || !res.ok) result = 'エラー：' + ((res && res.error) || '不明');
+  else if (action === 'status') result = res.closed ? '締切後' : res.applied ? '応募済み' : '未応募';
+  else if (action === 'submit') result = (res.updated ? '修正' : '新規') + '：' + res.receiptNo;
+  else result = 'OK';
+  if (who && who.test) result = '試験：' + result;
+  writeAccess_(kind, result, who ? who.sub : '');
+}
+function logLineAccess_(ev) {
+  if (!ev || typeof ev !== 'object') return;
+  var uid = ev.source && typeof ev.source.userId === 'string' ? ev.source.userId : '';
+  var kind;
+  if (ev.type === 'follow') kind = 'LINE：友だち追加';
+  else if (ev.type === 'unfollow') kind = 'LINE：ブロック';
+  else if (ev.type === 'message') kind = ev.message && ev.message.type === 'text' && typeof ev.message.text === 'string' && ev.message.text.trim() === GREET_TRIGGER ? 'LINE：「応募フォーム」を押した' : 'LINE：メッセージ';
+  else kind = 'LINE：' + String(ev.type || '不明').slice(0, 30);
+  var redelivery = ev.deliveryContext && ev.deliveryContext.isRedelivery;
+  writeAccess_(kind, redelivery ? '再送' : '', uid);
+}
+
 /* ===== リッチメニュー「応募フォーム」→ 名乗り（LINE の Webhook） ===== */
 function ensureGreetSheet_(ss) {
   var sh = ss.getSheetByName(GREET_SHEET_NAME);
@@ -944,6 +992,7 @@ function entryLinkText_(head) {
 function handleWebhook_(body) {
   if (!isMyBot_(body.destination)) return;
   body.events.slice(0, 20).forEach(function (ev) {
+    logLineAccess_(ev);
     try { handleGreetEvent_(ev); } catch (x) { Logger.log('webhook event error: ' + (x && x.message)); }
   });
 }
