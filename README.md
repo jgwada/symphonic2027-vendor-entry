@@ -33,9 +33,11 @@ Code.gs のいちばん上: `DEADLINE` / `DEADLINE_TEXT` / `RESULT_DATE_TEXT`（
 ## 運用
 - `resetApplied('<LINEのsub>')` … 応募済みの印を消す（行を消しただけでは印は残る）
 - `resetGreet('<LINEのuserId>')` … 名乗りの印を消す（「名乗り」タブの行は別に消す）
+- `resetDraft('<LINEのsub>')` … 「下書き」タブのその人の行を消す（入力途中の自動保存。応募が成功すると自動で消える。載っていたファイルは次の `cleanupTemp` から24時間ルールに戻る）
+- 「下書き」タブ … 入力途中の自動保存（1人1行・`setup()` が作る）。列は更新日時・LINEユーザーID・LINE表示名・店舗名・まだの項目・下書きの中身（JSON。運営は読まない）。「まだの項目」を見ると、どこで止まっているか分かる
 - 運営が足した列（選考結果など）は上書きされない。見出しの名前で列を探す
 - 後から項目を足すときは `FIELDS` と index.html の schema の両方に足し、試験を通す。シート見出しは右端に自動で足される
-- 手元確認: `python3 -m http.server` → `http://localhost:8000/index.html?mock=1&state=new|applied|closed|closedApplied|notFriend|error`（localhost / 127.0.0.1 だけ有効）
+- 手元確認: `python3 -m http.server` → `http://localhost:8000/index.html?mock=1&state=new|draft|applied|closed|closedApplied|notFriend|error`（localhost / 127.0.0.1 だけ有効）
 
 ## リッチメニュー「応募フォーム」→ 名乗り（LINE の Webhook）
 リッチメニューの「応募フォーム」を押すと、トークに「応募フォーム」と送られる。doPost が LINE の Webhook として受け取る（本文に `events` 配列があるものだけ。既存の action API とは分けてあり、常に 200 で `{}` を返す）。

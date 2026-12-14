@@ -77,6 +77,8 @@ input[type=file]::file-selector-button{font:inherit}
 .errbox li{margin:2px 0}
 .submit{margin-top:24px}
 .submit .note{margin-top:12px}
+.submit .draftstat{margin:8px 0 0;font-size:12px;text-align:center;min-height:1.7em}
+.autosave{margin:0 0 4px}
 .done h2{margin:28px 0 12px;font-size:19px}
 .done p{margin:0 0 10px}
 .done .rno{font-weight:700;font-size:17px}
@@ -204,6 +206,11 @@ const mockEntry = {
     file_pl: [{ id: 'mockfile00005', name: 'PL保険証の写し_1.pdf' }]
   }
 };
+const mockDraft = {
+  savedAt: '2026/12/14 14:05:00',
+  data: { company: '株式会社モック', shop: 'モックキッチン', rep: '滋賀 太郎', type: 'キッチンカー', carLen: '5.2', cashless: ['PayPay'] },
+  files: { file_car_photo: [{ id: 'mockfile00001', name: 'キッチンカーの写真_1.jpg' }] }
+};
 function mockApi(p) {
   const base = { deadlineText: '【モック】締切日時', resultDateText: '【モック】発表日' };
   return wait(250).then(async function () {
@@ -219,8 +226,10 @@ function mockApi(p) {
       const applied = MOCK_STATE === 'applied' || MOCK_STATE === 'closedApplied';
       const r = Object.assign({ ok: true, closed: closed, applied: applied, canEdit: applied && !closed }, base);
       if (applied) r.entry = mockEntry;
+      if (MOCK_STATE === 'draft') r.draft = mockDraft; // 下書きつきの未応募
       return r;
     }
+    if (p.action === 'draft') return { ok: true };
     if (p.action === 'upload') return { ok: true, fileId: 'mock' + Date.now() + Math.floor(Math.random() * 1000), name: p.name };
     if (p.action === 'submit') {
       return { ok: true, receiptNo: p.mode === 'update' ? 'SS27-MOCK-0000-01' : 'SS27-MOCK-0001-01', updated: p.mode === 'update' };
@@ -245,12 +254,15 @@ async function apiOnce(action, payload) {
   if (MOCK) res = await mockApi(body);
   else {
     const ctl = new AbortController();
-    const timer = setTimeout(function () { ctl.abort(); }, 120000);
+    const timer = setTimeout(function () { ctl.abort(); }, action === 'draft' ? 20000 : 120000);
     try {
-      const r = await fetch(API_URL, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(body), signal: ctl.signal });
+      const text = JSON.stringify(body);
+      // 自動保存は画面を閉じる瞬間にも送る。小さい本文だけ keepalive（上限64KB）を付けて届きやすくする
+      const r = await fetch(API_URL, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: text, keepalive: action === 'draft' && text.length < 20000, signal: ctl.signal });
       res = await r.json();
     } finally { clearTimeout(timer); }
   }
+  if (action === 'draft') return res; // 自動保存は入力中に画面が飛ばないよう、ログインし直しも busy の再試行もしない
   if (res && res.error === 'unauthorized' && action !== 'status' && !reloginRecently()) {
     relogin();
     const e = new Error('relogin'); e.relogin = true; throw e;
@@ -458,13 +470,16 @@ function renderForm(st) {
   });
   const errbox = el('div', { class: 'errbox', id: 'errbox', hidden: true, role: 'alert' });
   const btn = el('button', { type: 'submit', class: 'btn', id: 'submitBtn', text: S.mode === 'update' ? '変更を保存する' : '応募する' });
+  const auto = autosaveEnabled();
   const tail = S.readonly ? null : el('div', { class: 'submit' }, errbox, btn,
+    auto ? el('p', { class: 'note draftstat', id: 'draftStat', 'aria-live': 'polite' }) : null,
     el('p', { class: 'note', text: 'ご応募は、LINEアカウント1つにつき1店舗です。送信後も' + st.deadlineText + 'まで、このフォームを開き直すと内容の確認・変更ができます。' }));
   if (S.readonly) { all.disabled = true; }
   add(form, tail);
   form.addEventListener('submit', function (ev) { ev.preventDefault(); onSubmit(); });
   const onEdit = function (ev) {
     applyVisibility();
+    scheduleDraft();
     const q = ev.target && ev.target.closest ? ev.target.closest('.q') : null;
     if (q) q.classList.remove('err');
   };
@@ -479,10 +494,18 @@ function renderForm(st) {
   } else if (S.readonly) {
     top.push(el('div', { class: 'banner' }, el('p', { class: 'rno', text: '受付番号：' + S.receiptNo })));
   }
-  show(top, intro(st), form);
+  const fromServer = auto && !st.entry && st.draft ? st.draft : null;
+  if (fromServer) {
+    const t = draftTimeText(fromServer.savedAt);
+    top.push(el('div', { class: 'banner' }, el('p', { text: '前回の入力内容を表示しています' + (t ? '（保存：' + t + '）' : '') })));
+  }
+  show(top, intro(st), auto ? el('p', { class: 'note autosave', text: '入力内容は自動で保存されます。送信ボタンを押すまで応募にはなりません。' }) : null, form);
   if (st.entry) fillEntry(st.entry);
+  else if (fromServer) fillEntry(fromServer); // サーバーの下書き。ログインし直し用の退避（restoreDraft）はこれより新しいので後で上書きさせる
   applyVisibility();
+  AS.last = auto ? JSON.stringify(draftPayload()) : ''; // 開いた時点の中身は送り直さない
   restoreDraft();
+  scheduleDraft(); // 退避から戻した中身がサーバーの下書きと違えば保存する（同じなら送らない）
 }
 
 /* ===== 値の読み書き・出し分け ===== */
@@ -576,6 +599,68 @@ function fillEntry(entry) {
   FIELDS.forEach(function (f) { if (S.refs[f.key + ':warn']) S.refs[f.key + ':warn'](); });
 }
 
+/* ===== 下書きの自動保存（新規で入力中のときだけ。サーバーの「下書き」タブへ） ===== */
+const AUTOSAVE_MS = 3000;
+const AS = { timer: 0, inflight: false, again: false, last: '', stopped: false };
+function autosaveEnabled() { return S.mode === 'new' && !S.readonly; }
+/** 送る中身：collect() の data と、アップロードが終わったファイルの {id, name}（saveDraft() と同じ作り） */
+function draftPayload() {
+  const c = collect();
+  const files = {};
+  FIELDS.forEach(function (f) {
+    if (f.type === 'file') files[f.key] = S.files[f.key].filter(function (x) { return x.status === 'done'; }).map(function (x) { return { id: x.id, name: x.name }; });
+  });
+  return { data: c.data, files: files };
+}
+function draftTimeText(s) {
+  const m = /^(\d{4})\/(\d{2})\/(\d{2}) (\d{2}):(\d{2})/.exec(String(s || ''));
+  return m ? parseInt(m[2], 10) + '月' + parseInt(m[3], 10) + '日 ' + m[4] + ':' + m[5] : '';
+}
+function setDraftStat(kind) {
+  const p = document.getElementById('draftStat');
+  if (!p) return;
+  if (kind === 'saving') p.textContent = '保存しています…';
+  else if (kind === 'fail') p.textContent = '保存できませんでした（入力はそのまま続けられます）';
+  else if (kind === 'saved') { const d = new Date(); p.textContent = '保存しました（' + d.getHours() + ':' + String(d.getMinutes()).padStart(2, '0') + '）'; }
+  else p.textContent = '';
+}
+/** 入力・変更のたびに呼ぶ。最後の変更から3秒たったら保存する */
+function scheduleDraft(ms) {
+  if (!autosaveEnabled() || AS.stopped) return;
+  clearTimeout(AS.timer);
+  AS.timer = setTimeout(pushDraft, ms || AUTOSAVE_MS);
+}
+function stopAutosave() {
+  AS.stopped = true;
+  clearTimeout(AS.timer); AS.timer = 0;
+}
+/** すぐ保存する（前回と同じ内容なら送らない。保存中なら終わってから1回だけ送り直す）。失敗しても入力は止めない */
+async function pushDraft() {
+  clearTimeout(AS.timer); AS.timer = 0;
+  if (!autosaveEnabled() || AS.stopped || sending) return;
+  if (AS.inflight) { AS.again = true; return; }
+  const p = draftPayload();
+  const key = JSON.stringify(p);
+  if (key === AS.last) return;
+  AS.inflight = true;
+  setDraftStat('saving');
+  try {
+    const res = await apiOnce('draft', p);
+    if (AS.stopped) return;
+    if (res && res.ok) { AS.last = key; setDraftStat(res.skipped ? '' : 'saved'); }
+    else if (res && res.error === 'busy') { setDraftStat(''); scheduleDraft(8000); } // 順番待ちが取れなかった。黙って少し後に保存し直す
+    else setDraftStat('fail');
+  } catch (e) {
+    setDraftStat('fail');
+  } finally {
+    AS.inflight = false;
+    if (AS.again) { AS.again = false; pushDraft(); }
+  }
+}
+// 画面を閉じる・LINE に戻すときはすぐ送る（届かなくてもよい）
+document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'hidden') pushDraft(); });
+window.addEventListener('pagehide', function () { pushDraft(); });
+
 /* ===== 郵便番号 ===== */
 async function searchZip() {
   const inp = S.refs.zip;
@@ -599,6 +684,7 @@ async function searchZip() {
     S.refs.city.value = r.address2;
     S.refs.addr.value = r.address3;
     ['pref', 'city', 'addr'].forEach(function (k) { S.wraps[k].classList.remove('err'); });
+    scheduleDraft();
   } catch (e) { say('住所の検索に失敗しました。'); }
 }
 
@@ -679,7 +765,7 @@ async function uploadItem(key, item) {
     const b64 = await toBase64(p.blob);
     const res = await api('upload', { field: key, name: p.name, mimeType: p.mime, base64: b64 });
     if (S.files[key].indexOf(item) < 0) return;
-    if (res && res.ok) { item.status = 'done'; item.id = res.fileId; item.name = res.name || p.name; item.msg = ''; }
+    if (res && res.ok) { item.status = 'done'; item.id = res.fileId; item.name = res.name || p.name; item.msg = ''; scheduleDraft(); }
     else { item.status = 'error'; item.msg = (res && res.message) || ''; }
   } catch (e) {
     if (e && e.relogin) return;
@@ -703,6 +789,7 @@ function renderFiles(key) {
       el('button', { type: 'button', class: 'delbtn', text: '削除', onclick: function () {
         S.files[key] = S.files[key].filter(function (x) { return x !== item; });
         renderFiles(key);
+        scheduleDraft();
       } }));
   }));
 }
@@ -804,9 +891,10 @@ async function onSubmit() {
   } catch (e) {
     if (e && e.relogin) return;
     showErrors([{ key: '', label: '', msg: '通信に失敗しました。電波の良いところで、もう一度お試しください。' }]);
-  } finally { sending = false; btn.disabled = false; btn.textContent = label; allset.disabled = S.readonly; }
+  } finally { sending = false; btn.disabled = false; btn.textContent = label; allset.disabled = S.readonly; scheduleDraft(); }
 }
 function showDone(res) {
+  stopAutosave(); // 送信できたので自動保存は止める（タイマーも消す）
   const st = S.ctx;
   const upd = res.updated || S.mode === 'update';
   show(el('div', { class: 'done' },

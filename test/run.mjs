@@ -96,6 +96,13 @@ function makeEnv(opt = {}) {
     tab.getMaxRows = () => 1000;
     tab.appendRow = (vals) => { rangeOf(tab.lastRow + 1, 1, 1, vals.length).setValues([vals]); return tab; };
     tab.setFrozenRows = (n) => { tab.frozen = n; };
+    tab.setColumnWidth = (c, w) => { tab.widths = { ...(tab.widths || {}), [c]: w }; };
+    tab.deleteRow = (r) => { // 下の行を1つ上へ詰める（本物と同じ）
+      const moved = new Map(), movedFmt = new Map();
+      for (const [k, v] of tab.cells) { const [rr, cc] = k.split(',').map(Number); if (rr < r) moved.set(k, v); else if (rr > r) moved.set((rr - 1) + ',' + cc, v); }
+      for (const [k, v] of tab.fmt) { const [rr, cc] = k.split(',').map(Number); if (rr < r) movedFmt.set(k, v); else if (rr > r) movedFmt.set((rr - 1) + ',' + cc, v); }
+      tab.cells = moved; tab.fmt = movedFmt; tab.lastRow = Math.max(0, tab.lastRow - 1);
+    };
     tab.setName = (n) => { tab.name = n; };
     tab.getName = () => tab.name;
     tab.cell = (r, c) => (tab.cells.has(key(r, c)) ? tab.cells.get(key(r, c)) : '');
@@ -1220,6 +1227,310 @@ test('Webhook でも action API でもない壊れた本文は既存どおり／
   assert.equal(env.replies().length, 0);
   // action API の本文は Webhook 扱いにならない
   assert.equal(env.call({ action: 'status', ...env.as('Uapi') }).ok, true);
+});
+
+/* ---------- 下書きの自動保存（draft） ---------- */
+const draftTab = (env) => env.sheets.get(env.props.get('SHEET_ID')).tabs.find((t) => t.name === '下書き');
+const draftRows = (env) => { const t = draftTab(env); const rows = []; for (let r = 2; r <= t.lastRow; r++) rows.push([1, 2, 3, 4, 5, 6].map((c) => t.cell(r, c))); return rows; };
+const draft = (env, sub, data, files, extra = {}) => env.call({ action: 'draft', ...env.as(sub), data, files, ...extra });
+const asDraftFiles = (ids) => Object.fromEntries(Object.entries(ids).map(([k, arr]) => [k, arr.map((id, i) => ({ id, name: k + i + '.jpg' }))]));
+const missingOf = (env) => draftRows(env)[0][4].split('、');
+
+test('draft：保存→status で戻る（data・files）／2回保存しても行は1つ／タブの見出し・setup は何度でも', () => {
+  const env = makeEnv();
+  const t = draftTab(env);
+  assert.ok(t, 'setup で「下書き」タブができる');
+  assert.deepEqual([1, 2, 3, 4, 5, 6].map((c) => t.cell(1, c)), ['更新日時', 'LINEユーザーID', 'LINE表示名', '店舗名（屋号）', 'まだの項目', '下書きの中身']);
+  assert.equal(t.frozen, 1); assert.equal(t.fmt.get('5,3'), '@', '全列を文字の書式に');
+  const sub = 'Udraft';
+  const f = tentFiles(env, sub);
+  const files = asDraftFiles({ file_tent_photo: f.file_tent_photo });
+  const r1 = draft(env, sub, { type: 'テント（半張り）', shop: '下書き食堂', company: '株式会社下書き', tentCarKinds: ['トラック'] }, files);
+  assert.deepEqual(r1, { ok: true });
+  assert.equal(draftRows(env).length, 1);
+  const row = draftRows(env)[0];
+  assert.match(row[0], /^\d{4}\/\d\d\/\d\d \d\d:\d\d:\d\d$/); assert.equal(row[1], sub); assert.equal(row[2], 'LINE名'); assert.equal(row[3], '下書き食堂');
+  const st = env.call({ action: 'status', ...env.as(sub) });
+  assert.equal(st.ok, true); assert.equal(st.applied, false);
+  assert.equal(st.draft.data.shop, '下書き食堂'); assert.equal(st.draft.data.company, '株式会社下書き'); assert.deepEqual(st.draft.data.tentCarKinds, ['トラック']);
+  assert.deepEqual(st.draft.files.file_tent_photo, files.file_tent_photo);
+  assert.deepEqual(st.draft.files.file_pl, []);
+  assert.equal(st.draft.savedAt, row[0]);
+  // 2回目は上書き（行は1つのまま）。別の人は別の行
+  assert.equal(draft(env, sub, { type: 'テント（半張り）', shop: '改名食堂' }, {}).ok, true);
+  assert.equal(draftRows(env).length, 1);
+  assert.equal(env.call({ action: 'status', ...env.as(sub) }).draft.data.shop, '改名食堂');
+  assert.deepEqual(env.call({ action: 'status', ...env.as(sub) }).draft.files.file_tent_photo, []);
+  assert.equal(draft(env, 'Uother', { shop: '別の人' }, {}).ok, true);
+  assert.equal(draftRows(env).length, 2);
+  assert.equal(env.call({ action: 'status', ...env.as('Uother') }).draft.data.shop, '別の人');
+  assert.equal(env.call({ action: 'status', ...env.as('Unone') }).draft, undefined, '下書きが無い人には付けない');
+  // setup を何度実行しても増えない・中身も消えない
+  env.ctx.setup(); env.ctx.setup();
+  assert.equal(env.sheets.get(env.props.get('SHEET_ID')).tabs.filter((x) => x.name === '下書き').length, 1);
+  assert.equal(draftRows(env).length, 2);
+  // タブが無くても最初の保存で作る
+  const e2 = makeEnv();
+  const ss = e2.sheets.get(e2.props.get('SHEET_ID'));
+  ss.tabs.splice(ss.tabs.indexOf(draftTab(e2)), 1);
+  assert.equal(e2.call({ action: 'status', ...e2.as('Uz') }).ok, true, 'タブが無くても status は通る');
+  assert.equal(draft(e2, 'Uz', { shop: 'x' }, {}).ok, true);
+  assert.equal(draftTab(e2).frozen, 1); assert.equal(draftRows(e2).length, 1);
+});
+
+test('draft：FIELDS に無いキー・ファイル欄・文字以外は捨てる／長い文字は切る／ファイル欄の整形／45,000字超は tooLarge', () => {
+  const env = makeEnv();
+  const long = 'あ'.repeat(2500);
+  const ok = 'A'.repeat(33);
+  const r = draft(env, 'Uc', { shop: long, evil: 'x', __proto__x: 'y', file_pl: 'zzz', staff: 5, pr: { a: 1 }, cashless: ['PayPay', 5, null, 'その他'], consents: 'x', type: 'キッチンカー' },
+    { file_car_photo: [{ id: ok, name: 'n'.repeat(200) }, { id: 'bad id!', name: 'x' }, { id: 'short', name: 'x' }, { id: ok, name: 'dup' }, 'str', null, { id: 'B'.repeat(33) }, { id: 'C'.repeat(33), name: 'c' }, { id: 'D'.repeat(33), name: 'd' }],
+      file_pl: [{ id: 'E'.repeat(33), name: 'pl' }], notAField: [{ id: 'F'.repeat(33), name: 'x' }], file_tent_photo: 'x' });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  const json = JSON.parse(draftRows(env)[0][5]);
+  assert.equal(json.data.shop.length, 2000);
+  assert.deepEqual(Object.keys(json.data).sort(), ['cashless', 'shop', 'type']);
+  assert.deepEqual(json.data.cashless, ['PayPay', 'その他']);
+  assert.deepEqual(json.files.file_car_photo.map((x) => [x.id[0], x.name.length]), [['A', 100], ['B', 4], ['C', 1]], '1欄3つまで・不正なID・重複は外す・名前は100字・名前なしは file');
+  assert.equal(json.files.file_car_photo[1].name, 'file');
+  assert.deepEqual(json.files.file_pl.map((x) => x.name), ['pl']);
+  assert.deepEqual(Object.keys(json.files).sort(), ['file_car_layout', 'file_car_permit', 'file_car_photo', 'file_menu_photo', 'file_pl', 'file_tent_photo']);
+  assert.deepEqual(json.files.file_tent_photo, []);
+  // 本文が配列・文字などでも落ちない
+  for (const bad of [null, 'x', [], 5]) assert.equal(draft(env, 'Ucc', bad, bad).ok, true);
+  // 45,000字を超えたら tooLarge（行は増えず、既存の行は変わらない）
+  const before = JSON.stringify(draftRows(env));
+  const big = {}; for (const k of ['company', 'shop', 'rep', 'contact', 'city', 'addr', 'invoiceTo', 'invoiceNo', 'carPlate', 'genFuelOther', 'menuProcess', 'item1Name', 'item1Price', 'item2Name', 'item2Price', 'moreItems', 'history', 'pr', 'inquiry', 'cashlessOther', 'email', 'tel', 'dayMobile', 'zip']) big[k] = 'い'.repeat(2000);
+  const rb = draft(env, 'Uc', big, {});
+  assert.equal(rb.ok, false); assert.equal(rb.error, 'tooLarge');
+  assert.equal(JSON.stringify(draftRows(env)), before);
+  // 上限の内側なら保存できる（セルは5万字まで）
+  const mid = {}; for (const k of ['company', 'shop', 'rep', 'contact', 'city', 'addr', 'invoiceTo', 'menuProcess', 'item1Name', 'pr', 'history', 'inquiry']) mid[k] = 'う'.repeat(2000);
+  assert.equal(draft(env, 'Uc', mid, {}).ok, true);
+  assert.ok(draftRows(env)[0][5].length <= 45000);
+  // 先頭が = の店舗名も文字のまま
+  assert.equal(draft(env, 'Ueq', { shop: '=HYPERLINK("x")' }, {}).ok, true);
+  assert.deepEqual(draftTab(env).formulas, []);
+  assert.equal(draftRows(env).find((x) => x[1] === 'Ueq')[3], '=HYPERLINK("x")');
+});
+
+test('draft：応募済みは skipped で何も書かない／締切後は closed／本人確認できなければ unauthorized／順番待ちが取れなければ busy／アクセスに残さない', () => {
+  const env = makeEnv();
+  const sub = 'Uapplied';
+  assert.equal(submit(env, sub, 'new', tentData(), { ...NOFILES, ...tentFiles(env, sub) }).ok, true);
+  const r = draft(env, sub, { shop: '応募後' }, {});
+  assert.deepEqual(r, { ok: true, skipped: true });
+  assert.equal(draftRows(env).length, 0);
+  assert.equal(env.call({ action: 'status', ...env.as(sub) }).draft, undefined);
+  // 待つ間に送信が済んだ場合（ロックを取った時点で応募済みになる）も書かない
+  const orig = env.ctx.LockService.getScriptLock;
+  env.hooks.locked = false;
+  env.ctx.LockService.getScriptLock = () => { const l = orig(); const t = l.tryLock; l.tryLock = (ms) => { const ok = t(ms); env.props.set('applied:Uslow', 'SS27-X'); return ok; }; return l; };
+  assert.deepEqual(draft(env, 'Uslow', { shop: 'x' }, {}), { ok: true, skipped: true });
+  assert.equal(draftRows(env).length, 0); assert.equal(env.hooks.locked, false, 'ロックは返す');
+  env.ctx.LockService.getScriptLock = orig;
+  // 本人確認
+  for (const extra of [{ idToken: 'bad' }, { idToken: '' }, { userId: 'Uevil' }]) {
+    const x = env.call({ action: 'draft', data: { shop: 'x' }, files: {}, ...extra });
+    assert.equal(x.ok, false); assert.equal(x.error, 'unauthorized');
+  }
+  assert.equal(draftRows(env).length, 0);
+  // busy
+  env.hooks.locked = true;
+  const b = draft(env, 'Ubusy', { shop: 'x' }, {});
+  assert.equal(b.ok, false); assert.equal(b.error, 'busy');
+  env.hooks.locked = false;
+  assert.equal(draftRows(env).length, 0);
+  // アクセスには残さない（status は残る）
+  const acc = () => env.sheets.get(env.props.get('SHEET_ID')).tabs.find((t) => t.name === 'アクセス');
+  env.call({ action: 'status', ...env.as('Uacc2') });
+  const n = acc().lastRow;
+  draft(env, 'Uacc2', { shop: 'x' }, {}); draft(env, 'Uacc2', { shop: 'y' }, {}); env.call({ action: 'draft', idToken: 'bad' });
+  assert.equal(acc().lastRow, n, 'draft はアクセスタブに行を足さない');
+  // 締切後
+  env.run("DEADLINE = '2020-01-01T00:00:00+09:00'");
+  const rows = JSON.stringify(draftRows(env));
+  const c = draft(env, 'Uclosed2', { shop: 'x' }, {});
+  assert.equal(c.ok, false); assert.equal(c.error, 'closed');
+  assert.equal(JSON.stringify(draftRows(env)), rows);
+  assert.equal(env.call({ action: 'status', ...env.as('Uacc2') }).draft, undefined, '締切後の status に draft は付けない');
+});
+
+test('status の draft.files：他人のファイル・ゴミ箱・一時保管以外・IDが存在しない・持ち主なしは外れる／下書きが壊れていても status は通る', () => {
+  const env = makeEnv();
+  const sub = 'Ufilt';
+  const mine = env.upload(sub, 'file_pl', { mime: 'application/pdf', name: 'm.pdf' }).fileId;
+  const mine2 = env.upload(sub, 'file_menu_photo').fileId;
+  const theirs = env.upload('Uother', 'file_pl').fileId;
+  const trashed = env.upload(sub, 'file_pl').fileId; env.drive.get(trashed).trashed = true;
+  const moved = env.upload(sub, 'file_pl').fileId; env.drive.get(moved).parents = ['PARENTFOLDER0001'];
+  const noOwner = env.ctx.Drive.Files.create({ name: 'q.pdf', mimeType: 'application/pdf', parents: [env.temp()], description: '' }, null, { supportsAllDrives: true }).id;
+  const gone = 'ZZZZZZZZZZZZZZZZZZ';
+  const files = { file_pl: [mine, theirs, trashed, moved, gone].map((id, i) => ({ id, name: 'p' + i })), file_menu_photo: [{ id: noOwner, name: 'no' }, { id: mine2, name: 'menu.jpg' }] };
+  assert.equal(draft(env, sub, { shop: 'フィルタ' }, files).ok, true);
+  // 保存時は Drive を見ない（全部そのまま行に残る）
+  const saved = JSON.parse(draftRows(env)[0][5]);
+  assert.equal(saved.files.file_pl.length, 3, '1欄3つまで切るだけ');
+  const st = env.call({ action: 'status', ...env.as(sub) });
+  assert.equal(st.ok, true);
+  assert.deepEqual(st.draft.files.file_pl.map((x) => x.id), [mine]);
+  assert.deepEqual(st.draft.files.file_menu_photo, [{ id: mine2, name: 'menu.jpg' }]);
+  assert.equal(st.draft.data.shop, 'フィルタ');
+  // 下書きの行が壊れていても status 全体は成功（draft を付けないだけ）
+  draftTab(env).cells.set('2,6', '{ここが壊れている');
+  const st2 = env.call({ action: 'status', ...env.as(sub) });
+  assert.equal(st2.ok, true); assert.equal(st2.draft, undefined); assert.equal(st2.applied, false);
+  // タブごと読めなくても同じ
+  env.props.set('SHEET_ID', 'bogus');
+  const st3 = env.call({ action: 'status', ...env.as(sub) });
+  assert.equal(st3.ok, true); assert.equal(st3.draft, undefined);
+});
+
+test('新規送信の成功で自分の下書きの行だけが消える／失敗・invalid では消えない／消せなくても送信は成功／update は触らない', () => {
+  const env = makeEnv();
+  const sub = 'Usend';
+  const f = tentFiles(env, sub);
+  assert.equal(draft(env, 'Uabove', { shop: '上の人' }, {}).ok, true);
+  assert.equal(draft(env, sub, { shop: '送る人' }, asDraftFiles(f)).ok, true);
+  assert.equal(draft(env, 'Ubelow', { shop: '下の人' }, {}).ok, true);
+  assert.equal(draftRows(env).length, 3);
+  // invalid（必須が足りない）では消えない
+  assert.equal(submit(env, sub, 'new', tentData({ shop: '' }), { ...NOFILES, ...f }).error, 'invalid');
+  assert.equal(draftRows(env).length, 3);
+  // 書き込みが失敗（flush エラー）しても消えない
+  env.hooks.flushError = true;
+  assert.equal(submit(env, sub, 'new', tentData(), { ...NOFILES, ...f }).error, 'saveFailed');
+  env.hooks.flushError = false;
+  assert.equal(draftRows(env).length, 3); assert.ok(!env.props.has('applied:' + sub));
+  // 成功したら自分の行だけ消える
+  const r = submit(env, sub, 'new', tentData(), { ...NOFILES, ...f });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.deepEqual(draftRows(env).map((x) => x[1]), ['Uabove', 'Ubelow']);
+  assert.equal(env.call({ action: 'status', ...env.as(sub) }).draft, undefined);
+  // update では下書きに触らない
+  const t = draftTab(env); let calls = 0; const orig = t.deleteRow; t.deleteRow = (x) => { calls++; return orig(x); };
+  assert.equal(submit(env, sub, 'update', tentData({ staff: '4' }), { ...NOFILES, ...f }).ok, true);
+  assert.equal(calls, 0);
+  // 下書きの行が消せなくても送信は成功のまま
+  const f2 = tentFiles(env, 'Ubelow');
+  t.deleteRow = () => { throw new Error('delete failed'); };
+  const r2 = submit(env, 'Ubelow', 'new', tentData(), { ...NOFILES, ...f2 });
+  assert.equal(r2.ok, true, JSON.stringify(r2)); assert.ok(env.props.has('applied:Ubelow')); assert.equal(env.pushes().length, 3, '控えも送る（new・update・new）');
+  // 下書きタブが無い（まだ誰も保存していない）ときも普通に送れる
+  const e3 = makeEnv(); const ss = e3.sheets.get(e3.props.get('SHEET_ID')); ss.tabs.splice(ss.tabs.indexOf(draftTab(e3)), 1);
+  assert.equal(submit(e3, 'Unotab', 'new', tentData(), { ...NOFILES, ...tentFiles(e3, 'Unotab') }).ok, true);
+});
+
+test('cleanupTemp：下書きに載ったファイルは24時間を過ぎても消さない・載っていない古いファイルは消す・下書きが読めなければ何も消さない', () => {
+  const env = makeEnv();
+  const old = new Date(Date.now() - 48 * 3600 * 1000).toISOString();
+  const sub = 'Uclean2';
+  const mk = (name) => { const id = env.upload(sub, 'file_pl', { name }).fileId; env.drive.get(id).createdTime = old; return id; };
+  const kept = mk('kept.jpg'), kept2 = mk('kept2.jpg'), loose = mk('loose.jpg'), loose2 = mk('loose2.jpg');
+  assert.equal(draft(env, sub, { shop: 'x' }, { file_pl: [{ id: kept, name: 'a' }], file_menu_photo: [{ id: kept2, name: 'b' }] }).ok, true);
+  // 下書きタブが読めない（SHEET_ID が壊れた）日は1つも消さない
+  const sid = env.props.get('SHEET_ID');
+  env.props.set('SHEET_ID', 'bogus');
+  assert.equal(env.ctx.cleanupTemp(), 0);
+  for (const id of [kept, kept2, loose, loose2]) assert.equal(env.drive.get(id).trashed, false);
+  assert.equal(env.hooks.locked, false, 'ロックは返す');
+  // 下書きの行が壊れているときも同じ
+  env.props.set('SHEET_ID', sid);
+  draftTab(env).cells.set('3,6', '{壊れ');
+  draft(env, 'Ubrokenrow', { shop: 'y' }, {}); draftTab(env).cells.set('3,6', '{壊れ');
+  assert.equal(env.ctx.cleanupTemp(), 0);
+  assert.equal(env.drive.get(loose).trashed, false);
+  draftTab(env).cells.set('3,6', JSON.stringify({ data: {}, files: {} }));
+  // 読めるなら、載っていないものだけ消える
+  assert.equal(env.ctx.cleanupTemp(), 2);
+  assert.equal(env.drive.get(kept).trashed, false); assert.equal(env.drive.get(kept2).trashed, false);
+  assert.equal(env.drive.get(loose).trashed, true); assert.equal(env.drive.get(loose2).trashed, true);
+  // 下書きを消す（resetDraft）と、次の日には消える
+  env.ctx.resetDraft(sub);
+  assert.equal(env.ctx.cleanupTemp(), 2);
+  assert.equal(env.drive.get(kept).trashed, true);
+  // 下書きタブが無いときは普通に消す
+  const e2 = makeEnv(); const ss = e2.sheets.get(e2.props.get('SHEET_ID')); ss.tabs.splice(ss.tabs.indexOf(draftTab(e2)), 1);
+  const o = e2.upload('Ux', 'file_pl').fileId; e2.drive.get(o).createdTime = old;
+  assert.equal(e2.ctx.cleanupTemp(), 1);
+});
+
+test('resetDraft：その人の行だけ消す／無くても落ちない／ID なしは例外／ロックが取れなければ例外', () => {
+  const env = makeEnv();
+  draft(env, 'Ur1', { shop: 'a' }, {}); draft(env, 'Ur2', { shop: 'b' }, {});
+  env.ctx.resetDraft('Ur1');
+  assert.deepEqual(draftRows(env).map((x) => x[1]), ['Ur2']);
+  env.ctx.resetDraft('Unobody');
+  assert.equal(draftRows(env).length, 1);
+  assert.throws(() => env.ctx.resetDraft(''));
+  env.hooks.locked = true;
+  assert.throws(() => env.ctx.resetDraft('Ur2'));
+  env.hooks.locked = false;
+  assert.equal(draftRows(env).length, 1);
+  env.ctx.resetDraft('Ur2');
+  assert.equal(draftRows(env).length, 0);
+  assert.equal(env.hooks.locked, false);
+});
+
+test('「まだの項目」：必須の足りない項目が入る（キッチンカーとテントで変わる）／出店形態が未選択／全部そろえば「なし（送信まだ）」', async () => {
+  const env = makeEnv();
+  const sub = 'Umiss';
+  // キッチンカーを選んだだけ
+  draft(env, sub, { type: 'キッチンカー', company: '株式会社A' }, {});
+  let m = missingOf(env);
+  for (const l of ['店舗名（屋号）', '代表者名', '車両の全長（m）', '発電機', 'LPガスの使用（キッチンカー）'.replace('（キッチンカー）', ''), 'キッチンカーの写真', '車内の配置図', '営業許可証の写し', 'メインメニューの写真', 'PL保険証の写し', '同意事項', '使用できるキャッシュレス決済', '出店商品①の商品名']) assert.ok(m.includes(l), l + ' が入る: ' + m.join('|'));
+  for (const l of ['会社名（団体名）', 'ブースの写真・イメージ', '火気の使用', 'メニューごとのメニュー名と簡単な調理工程', '搬入で使用する車の種類', 'インボイス登録番号', '店舗のPR文']) assert.ok(!m.includes(l), l + ' は入らない（入力済み・テント用・任意）');
+  assert.ok(!m.includes('発電機の出力（kVA）'), '発電機を選ぶまでは出ない');
+  // テントに切り替え
+  draft(env, sub, { type: 'テント（半張り）', company: '株式会社A', genUse: '持ち込む' }, {});
+  m = missingOf(env);
+  for (const l of ['ブースの写真・イメージ', '火気の使用', 'メニューごとのメニュー名と簡単な調理工程', '搬入で使用する車の種類', 'メインメニューの写真', 'PL保険証の写し']) assert.ok(m.includes(l), l);
+  for (const l of ['車両の全長（m）', 'キッチンカーの写真', '営業許可証の写し', '発電機の出力（kVA）']) assert.ok(!m.includes(l), l + ' は入らない');
+  // 条件つきの項目：発電機を持ち込む → 出力・燃料が出る
+  draft(env, sub, { type: 'キッチンカー', genUse: '持ち込む', genFuel: 'その他' }, {});
+  m = missingOf(env);
+  for (const l of ['発電機の出力（kVA）', '発電機の燃料（その他）']) assert.ok(m.includes(l), l);
+  // ファイルが足りない欄も入る／入れた欄は消える
+  const f = await carFiles(env, sub, { file_pl: 1 });
+  draft(env, sub, carData(), asDraftFiles({ ...f, file_pl: [] }));
+  assert.deepEqual(missingOf(env), ['PL保険証の写し']);
+  // 出店形態が未選択
+  draft(env, sub, { shop: 'x' }, {});
+  assert.ok(missingOf(env).includes('出店形態'));
+  // 全部そろった（形式の直しも無い）
+  draft(env, sub, carData(), asDraftFiles(f));
+  assert.equal(draftRows(env)[0][4], 'なし（送信まだ）');
+  // 形式が正しくない値（メールアドレス）も「まだ」に入る
+  draft(env, sub, carData({ email: 'abc' }), asDraftFiles(f));
+  assert.deepEqual(missingOf(env), ['メールアドレス']);
+  assert.equal(draftRows(env).length, 1);
+});
+
+test('index.html（下書きの自動保存）：3秒のデバウンス・離れるとき即保存・relogin も busy 再試行もしない・復元の順・モック・送信成功で止める', () => {
+  const script = [...HTML.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1])[0];
+  assert.ok(script.includes('const AUTOSAVE_MS = 3000;') && /clearTimeout\(AS\.timer\);\s*AS\.timer = setTimeout\(pushDraft, ms \|\| AUTOSAVE_MS\)/.test(script), '3秒のデバウンス');
+  assert.ok(script.includes("function autosaveEnabled() { return S.mode === 'new' && !S.readonly; }"));
+  assert.ok(script.includes("document.addEventListener('visibilitychange'") && script.includes("document.visibilityState === 'hidden'") && script.includes("window.addEventListener('pagehide'"));
+  assert.ok(script.includes('if (key === AS.last) return;'), '前回と同じ内容は送らない');
+  assert.ok(script.includes('if (AS.inflight) { AS.again = true; return; }') && /finally \{\s*AS\.inflight = false;\s*if \(AS\.again\) \{ AS\.again = false; pushDraft\(\); \}/.test(script), '保存中の変更は終わってから1回だけ');
+  assert.ok(script.includes("await apiOnce('draft', p)"), 'busy の再試行をする api() は通さない');
+  assert.ok(/if \(action === 'draft'\) return res;[\s\S]*?relogin\(\);/.test(script) && script.indexOf("if (action === 'draft') return res;") < script.indexOf("res.error === 'unauthorized' && action !== 'status'"), 'draft は relogin より前で返す');
+  for (const t of ['入力内容は自動で保存されます。送信ボタンを押すまで応募にはなりません。', '保存しています…', '保存できませんでした（入力はそのまま続けられます）', "'保存しました（'", '前回の入力内容を表示しています', '（保存：']) assert.ok(script.includes(t), t);
+  // collect() の data と、done のファイルの {id, name}
+  assert.ok(/function draftPayload\(\) \{\s*const c = collect\(\);[\s\S]*?x\.status === 'done'[\s\S]*?\{ id: x\.id, name: x\.name \}[\s\S]*?return \{ data: c\.data, files: files \};/.test(script));
+  // 復元：サーバーの下書き→ applyVisibility → ログインし直しの退避（restoreDraft）の順
+  const rf = script.match(/function renderForm\(st\) \{[\s\S]*?\n\}/)[0];
+  const iFill = rf.indexOf('fillEntry(fromServer)'), iVis = rf.indexOf('applyVisibility();', iFill), iRes = rf.indexOf('restoreDraft();');
+  assert.ok(iFill > 0 && iFill < iVis && iVis < iRes);
+  assert.ok(/const fromServer = auto && !st\.entry && st\.draft \? st\.draft : null;/.test(rf), '新規（entry なし）で draft があるときだけ');
+  assert.ok(rf.includes('auto ? el(') && rf.includes("auto ? el('p', { class: 'note draftstat'"), '修正・締切後は表示も出さない');
+  // 入力・ファイル・郵便番号・削除で予約する
+  assert.ok(/const onEdit = function \(ev\) \{\s*applyVisibility\(\);\s*scheduleDraft\(\);/.test(script));
+  assert.ok(/item\.msg = ''; scheduleDraft\(\); \}/.test(script) && /renderFiles\(key\);\s*scheduleDraft\(\);\s*\} \}\)\);/.test(script) && /scheduleDraft\(\);\s*\} catch \(e\) \{ say\('住所の検索に失敗しました。'\)/.test(script));
+  // 送信が成功したら止める
+  assert.ok(/function showDone\(res\) \{\s*stopAutosave\(\);/.test(script));
+  assert.ok(/function stopAutosave\(\) \{\s*AS\.stopped = true;\s*clearTimeout\(AS\.timer\)/.test(script));
+  // モック
+  assert.ok(script.includes("MOCK_STATE === 'draft'") && script.includes("if (p.action === 'draft') return { ok: true };"));
 });
 
 /* ---------- 実行 ---------- */

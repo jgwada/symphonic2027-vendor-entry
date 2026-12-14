@@ -35,6 +35,11 @@ var GREET_THANKS = 'ありがとうございます。下記のリンクから応
 var GREET_LINK = '下記のリンクから応募フォームにお進みください。';
 var ACCESS_SHEET_NAME = 'アクセス';
 var ACCESS_HEADERS = ['日時', '種類', '結果', 'LINEユーザーID'];
+var DRAFT_SHEET_NAME = '下書き';
+var DRAFT_HEADERS = ['更新日時', 'LINEユーザーID', 'LINE表示名', '店舗名（屋号）', 'まだの項目', '下書きの中身'];
+var DRAFT_NONE_TEXT = 'なし（送信まだ）';
+var MAX_DRAFT_JSON = 45000; // 1セルは5万字まで。下書きの中身（JSON）をこの字数に収める
+var DRAFT_ID_RE = /^[A-Za-z0-9_-]{10,200}$/;
 var WEBHOOK_DEDUPE_SEC = 6 * 60 * 60;
 var MAX_TEXT = 2000;
 var MAX_FILE_BYTES = 10 * 1024 * 1024;
@@ -162,7 +167,8 @@ function doPost(e) {
 function handle_(body) {
   var ctx = { who: null };
   var res = handleAction_(body, ctx);
-  logFormAccess_(body, ctx.who, res);
+  /* 自動保存（draft）はアクセス記録に残さない。入力のたびに数秒おきに来るので、「アクセス」タブがすぐ埋まって本来の記録が読めなくなるため */
+  if (!(body && typeof body === 'object' && body.action === 'draft')) logFormAccess_(body, ctx.who, res);
   return res;
 }
 function handleAction_(body, ctx) {
@@ -175,6 +181,7 @@ function handleAction_(body, ctx) {
       case 'status': return actionStatus_(who);
       case 'upload': return actionUpload_(who, body);
       case 'submit': return actionSubmit_(who, body);
+      case 'draft': return actionDraft_(who, body);
       default: return err_('badRequest', 'リクエストの形式が正しくありません。');
     }
   } catch (x) {
@@ -274,6 +281,7 @@ function setup() {
   }
   ensureHeaders_(sh);
   ensureGreetSheet_(ss);
+  ensureDraftSheet_(ss);
   Logger.log('setup done');
 }
 /** 時間トリガー（1日1回の片付け）と、シートを開いたときのメニューを作る。 */
@@ -299,12 +307,16 @@ function cleanupTemp() {
   }
 }
 function cleanupTempLocked_(tempId) {
+  /* 下書きに載っているファイルは24時間を過ぎても残す。下書きが読めなければ、載っているか分からないので今日は1つも消さない */
+  var keep;
+  try { keep = draftFileIds_(); } catch (x) { Logger.log('cleanupTemp: 下書きが読めないので今日は何もしない: ' + (x && x.message)); return 0; }
   var limit = new Date().getTime() - TEMP_MAX_AGE_MS;
   var n = 0;
   driveList_("'" + esc_(tempId) + "' in parents and trashed = false").forEach(function (f) {
     if (f.mimeType === FOLDER_MIME) return;
     if (!f.parents || f.parents.indexOf(tempId) < 0) return;
     if (Date.parse(f.createdTime) > limit) return;
+    if (keep[f.id]) return;
     driveTrash_(f.id);
     n++;
   });
@@ -316,6 +328,19 @@ function resetApplied(sub) {
   if (!sub) throw new Error('LINEのユーザーIDを渡してください。');
   props_().deleteProperty('applied:' + sub);
   Logger.log('applied mark removed');
+}
+/** 下書き（「下書き」タブのその人の行）を消す（手で使う）。 */
+function resetDraft(sub) {
+  if (!sub) throw new Error('LINEのユーザーIDを渡してください。');
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) throw new Error('混み合っています。しばらくしてからもう一度実行してください。');
+  var removed;
+  try {
+    removed = deleteDraftRow_(sub);
+  } finally {
+    lock.releaseLock();
+  }
+  Logger.log(removed ? 'draft removed' : 'no draft');
 }
 /** 名乗りの印（greet:<userId>）を消す（手で使う。「名乗り」タブの行は別に消す） */
 function resetGreet(userId) {
@@ -449,12 +474,158 @@ function actionStatus_(who) {
   var closed = isClosed_();
   var receipt = prop_('applied:' + who.sub);
   var res = { ok: true, closed: closed, applied: !!receipt, canEdit: !closed && !!receipt, deadlineText: DEADLINE_TEXT, resultDateText: RESULT_DATE_TEXT };
+  if (!closed && !receipt) {
+    /* 下書きが読めなくても status は失敗させない（draft を付けないだけ） */
+    try {
+      var dr = loadDraft_(who.sub);
+      if (dr) res.draft = dr;
+    } catch (x) {
+      Logger.log('loadDraft_ error: ' + (x && x.message));
+    }
+  }
   if (receipt) {
     var entry = loadEntry_(receipt);
     if (!entry) return err_('rowNotFound', 'ご応募内容を読み込めませんでした。運営までお問い合わせください。');
     res.entry = entry;
   }
   return res;
+}
+
+/* ===== draft（入力途中の自動保存。「下書き」タブに1人1行） ===== */
+function ensureDraftSheet_(ss) {
+  var sh = ss.getSheetByName(DRAFT_SHEET_NAME);
+  if (!sh) {
+    sh = ss.insertSheet(DRAFT_SHEET_NAME);
+    sh.getRange(1, 1, sh.getMaxRows(), DRAFT_HEADERS.length).setNumberFormat('@');
+    sh.setColumnWidth(DRAFT_HEADERS.length, 120); // 最後の列は JSON。運営は読まないので狭くてよい
+  }
+  var cur = sh.getLastRow() >= 1 ? sh.getRange(1, 1, 1, DRAFT_HEADERS.length).getValues()[0].map(String) : [];
+  if (cur.join('|') !== DRAFT_HEADERS.join('|')) {
+    sh.getRange(1, 1, 1, DRAFT_HEADERS.length).setNumberFormat('@').setValues([DRAFT_HEADERS]).setFontWeight('bold');
+    sh.setFrozenRows(1);
+  }
+  return sh;
+}
+function draftSheetOrNull_() {
+  var sid = prop_('SHEET_ID');
+  if (!sid) throw new Error('setup() が終わっていません。');
+  return SpreadsheetApp.openById(sid).getSheetByName(DRAFT_SHEET_NAME);
+}
+/** LINEユーザーID（2列目）でその人の行を探す。無ければ 0。 */
+function findDraftRow_(sh, sub) {
+  var last = sh.getLastRow();
+  if (last < 2) return 0;
+  var vals = sh.getRange(2, 2, last - 1, 1).getValues();
+  for (var i = 0; i < vals.length; i++) if (String(vals[i][0]) === sub) return i + 2;
+  return 0;
+}
+/** その人の下書きの行を消す。消したら true。失敗は例外のまま返す（呼ぶ側が決める）。 */
+function deleteDraftRow_(sub) {
+  var sh = draftSheetOrNull_();
+  if (!sh) return false;
+  var row = findDraftRow_(sh, sub);
+  if (!row) return false;
+  sh.deleteRow(row);
+  return true;
+}
+/** 下書きに載っているファイルID（cleanupTemp が消さないため）。タブが無ければ空。読めなければ例外。 */
+function draftFileIds_() {
+  var sh = draftSheetOrNull_();
+  var keep = {};
+  if (!sh) return keep;
+  var last = sh.getLastRow();
+  if (last < 2) return keep;
+  sh.getRange(2, DRAFT_HEADERS.length, last - 1, 1).getValues().forEach(function (r) {
+    var raw = String(r[0] || '');
+    if (!raw) return;
+    var j = JSON.parse(raw); // 壊れた行があれば例外にして、その日は何も消さない
+    var files = (j && j.files && typeof j.files === 'object') ? j.files : {};
+    Object.keys(files).forEach(function (k) {
+      if (Array.isArray(files[k])) files[k].forEach(function (x) { if (x && typeof x.id === 'string') keep[x.id] = true; });
+    });
+  });
+  return keep;
+}
+/** 下書きとして受け取った中身を整える。FIELDS のキーだけ・文字は MAX_TEXT で切る・ファイルは {id, name} だけ。 */
+function cleanDraft_(data, files) {
+  var outData = {}, outFiles = {}, seen = {};
+  var src = (data && typeof data === 'object' && !Array.isArray(data)) ? data : {};
+  FIELDS.forEach(function (f) {
+    if (f.type === 'file') return;
+    var raw = src[f.key];
+    if (f.type === 'check' || f.type === 'consent') {
+      if (Array.isArray(raw)) outData[f.key] = raw.filter(function (x) { return typeof x === 'string'; }).slice(0, 20).map(function (x) { return x.slice(0, MAX_TEXT); });
+    } else if (typeof raw === 'string') {
+      outData[f.key] = raw.slice(0, MAX_TEXT);
+    }
+  });
+  var fsrc = (files && typeof files === 'object' && !Array.isArray(files)) ? files : {};
+  fileFields_().forEach(function (f) {
+    var list = [];
+    if (Array.isArray(fsrc[f.key])) fsrc[f.key].forEach(function (x) {
+      if (list.length >= MAX_FILES_PER_FIELD || !x || typeof x !== 'object') return;
+      if (typeof x.id !== 'string' || !DRAFT_ID_RE.test(x.id) || seen[x.id]) return;
+      seen[x.id] = true;
+      list.push({ id: x.id, name: (typeof x.name === 'string' ? x.name.replace(/[\r\n\t]/g, ' ').slice(0, 100) : '') || 'file' });
+    });
+    outFiles[f.key] = list;
+  });
+  return { data: outData, files: outFiles };
+}
+/** 「まだの項目」：送信するとしたら足りない・直す項目のラベルを「、」でつなぐ。出店形態で出る項目は normalize_ などに任せる。 */
+function draftMissing_(d) {
+  var v = normalize_(d.data);
+  var idsByField = {};
+  Object.keys(d.files).forEach(function (k) { idsByField[k] = d.files[k].map(function (x) { return x.id; }); });
+  var f = normalizeFiles_(idsByField, v.out.type || '', v.out);
+  var labels = [];
+  /* errors は { field, message }。message は「ラベル＋文末」なので、ラベルは field から引く */
+  v.errors.concat(f.errors).forEach(function (e) {
+    var l = labelOf_(e.field);
+    if (labels.indexOf(l) < 0) labels.push(l);
+  });
+  return labels.length ? labels.join('、') : DRAFT_NONE_TEXT;
+}
+function actionDraft_(who, body) {
+  if (isClosed_()) return err_('closed', '応募の受付は終了しました。');
+  if (prop_('applied:' + who.sub)) return { ok: true, skipped: true }; // 応募済みは下書きを持たない
+  var d = cleanDraft_(body.data, body.files); // 保存時に Drive は見ない（遅くなるため。確認は復元時と送信時）
+  var json = JSON.stringify({ data: d.data, files: d.files });
+  if (json.length > MAX_DRAFT_JSON) return err_('tooLarge', '入力内容が大きすぎて、自動保存できませんでした。');
+  var missing = draftMissing_(d);
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(5000)) return err_('busy', '混み合っています。しばらくしてからもう一度お試しください。'); // 画面は黙って次の機会に保存し直す
+  try {
+    if (prop_('applied:' + who.sub)) return { ok: true, skipped: true }; // 待つ間に送信が済んだら、下書きを残さない
+    var sh = ensureDraftSheet_(SpreadsheetApp.openById(prop_('SHEET_ID')));
+    var row = findDraftRow_(sh, who.sub) || (sh.getLastRow() + 1);
+    var rng = sh.getRange(row, 1, 1, DRAFT_HEADERS.length);
+    rng.setNumberFormat('@');
+    rng.setValues([[nowText_(), who.sub, String(who.name || '').slice(0, 100), String(d.data.shop || '').slice(0, 100), missing, json].map(sheetText_)]);
+  } finally {
+    lock.releaseLock();
+  }
+  return { ok: true };
+}
+/** status 用：その人の下書き。ファイルは Drive で確かめて、本人のもので一時保管にあるものだけ返す。 */
+function loadDraft_(sub) {
+  var sh = draftSheetOrNull_();
+  if (!sh) return null;
+  var row = findDraftRow_(sh, sub);
+  if (!row) return null;
+  var vals = sh.getRange(row, 1, 1, DRAFT_HEADERS.length).getValues()[0];
+  var j = JSON.parse(String(vals[DRAFT_HEADERS.length - 1]));
+  var d = cleanDraft_(j && j.data, j && j.files);
+  var tempId = prop_('TEMP_FOLDER_ID');
+  var files = {};
+  Object.keys(d.files).forEach(function (k) {
+    files[k] = d.files[k].filter(function (x) {
+      var info = null;
+      try { info = driveGet_(x.id); } catch (e) { info = null; } // 読めないものは黙って外す
+      return isOwnFile_(info, sub, [tempId]);
+    });
+  });
+  return { data: d.data, files: files, savedAt: String(vals[0]) };
 }
 
 /* ===== upload ===== */
@@ -809,7 +980,12 @@ function submitLocked_(who, mode, v, idsByField, body, pre) {
     }
     var counts = {};
     Object.keys(finalFiles).forEach(function (k) { counts[k] = finalFiles[k].length; });
-    return { ok: true, receiptNo: receiptNo, updated: mode === 'update', _line: { text: buildLineText_(v, counts, receiptNo, mode === 'update') } };
+    var result = { ok: true, receiptNo: receiptNo, updated: mode === 'update', _line: { text: buildLineText_(v, counts, receiptNo, mode === 'update') } };
+    /* 新規の送信が書けたら下書きを消す。消せなくても送信は成功のまま（記録だけ残す）。修正（update）は下書きを使わない */
+    if (mode === 'new') {
+      try { deleteDraftRow_(sub); } catch (y) { Logger.log('draft delete failed: ' + (y && y.message)); }
+    }
+    return result;
   } catch (x) {
     Logger.log('submit failed: ' + (x && x.message));
     restoreCells_(sh, written); // new は書いた行を空に、update は元の値に戻す
