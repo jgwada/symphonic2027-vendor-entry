@@ -79,6 +79,7 @@ input[type=file]::file-selector-button{font:inherit}
 .submit .note{margin-top:12px}
 .submit .draftstat{margin:8px 0 0;font-size:12px;text-align:center;min-height:1.7em}
 .autosave{margin:0 0 4px}
+.draftstat .btn.sm{display:block;height:36px;margin:6px auto 0;font-size:13px}
 .done h2{margin:28px 0 12px;font-size:19px}
 .done p{margin:0 0 10px}
 .done .rno{font-weight:700;font-size:17px}
@@ -229,7 +230,7 @@ function mockApi(p) {
       if (MOCK_STATE === 'draft') r.draft = mockDraft; // 下書きつきの未応募
       return r;
     }
-    if (p.action === 'draft') return { ok: true };
+    if (p.action === 'draft') return params.get('draftErr') ? { ok: false, error: params.get('draftErr') } : { ok: true }; // draftErr=unauthorized などで失敗の表示を確かめる
     if (p.action === 'upload') return { ok: true, fileId: 'mock' + Date.now() + Math.floor(Math.random() * 1000), name: p.name };
     if (p.action === 'submit') {
       return { ok: true, receiptNo: p.mode === 'update' ? 'SS27-MOCK-0000-01' : 'SS27-MOCK-0001-01', updated: p.mode === 'update' };
@@ -622,6 +623,11 @@ function setDraftStat(kind) {
   if (kind === 'saving') p.textContent = '保存しています…';
   else if (kind === 'fail') p.textContent = '保存できませんでした（入力はそのまま続けられます）';
   else if (kind === 'saved') { const d = new Date(); p.textContent = '保存しました（' + d.getHours() + ':' + String(d.getMinutes()).padStart(2, '0') + '）'; }
+  else if (kind === 'expired') {
+    // 開いたまま時間がたち、LINE の本人確認が切れた。押すとログインし直し（入力は relogin が退避して戻す）、戻ったら自動で保存される
+    p.textContent = '';
+    add(p, '自動保存が止まっています。', el('button', { type: 'button', class: 'btn sm', text: '続きを保存する', onclick: relogin }));
+  }
   else p.textContent = '';
 }
 /** 入力・変更のたびに呼ぶ。最後の変更から3秒たったら保存する */
@@ -649,6 +655,7 @@ async function pushDraft() {
     if (AS.stopped) return;
     if (res && res.ok) { AS.last = key; setDraftStat(res.skipped ? '' : 'saved'); }
     else if (res && res.error === 'busy') { setDraftStat(''); scheduleDraft(8000); } // 順番待ちが取れなかった。黙って少し後に保存し直す
+    else if (res && res.error === 'unauthorized') setDraftStat('expired');
     else setDraftStat('fail');
   } catch (e) {
     setDraftStat('fail');

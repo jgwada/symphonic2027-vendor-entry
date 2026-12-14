@@ -1530,7 +1530,8 @@ test('index.html（下書きの自動保存）：3秒のデバウンス・離れ
   assert.ok(/function showDone\(res\) \{\s*stopAutosave\(\);/.test(script));
   assert.ok(/function stopAutosave\(\) \{\s*AS\.stopped = true;\s*clearTimeout\(AS\.timer\)/.test(script));
   // モック
-  assert.ok(script.includes("MOCK_STATE === 'draft'") && script.includes("if (p.action === 'draft') return { ok: true };"));
+  assert.ok(script.includes("MOCK_STATE === 'draft'") && script.includes("if (p.action === 'draft') return params.get('draftErr')"));
+    assert.ok(script.includes("else if (res && res.error === 'unauthorized') setDraftStat('expired');") && script.includes("text: '続きを保存する', onclick: relogin"));
 });
 
 /* ---------- 実行 ---------- */
