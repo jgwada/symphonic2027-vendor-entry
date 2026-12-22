@@ -1033,6 +1033,8 @@ test('index.html（再点検）：2分以内の再ログインはしない・下
 
 /* ---------- リッチメニュー「応募フォーム」→ 名乗り（Webhook） ---------- */
 const LINK = '下記のリンクから応募フォームにお進みください。\nhttps://liff.line.me/TEST-LIFF';
+const GUIDE = 'まず、下記の募集要項をご確認ください（キッチンカー用・テント用があります）。\nhttps://symphonic2027.biwakolaa.com/food-entry.html\n\n内容にご同意いただけましたら、' + LINK;
+const THANKS = 'ありがとうございます。\n' + GUIDE;
 const msgEv = (uid, text, id, extra = {}) => ({ type: 'message', webhookEventId: id, replyToken: 'rt-' + id, source: { type: 'user', userId: uid }, message: { type: 'text', id: '1', text }, ...extra });
 const hook = (env, events, destination = 'Ubotself') => {
   const o = env.ctx.doPost({ postData: { contents: JSON.stringify({ destination, events }) } });
@@ -1055,9 +1057,9 @@ test('Webhook：初回「応募フォーム」→ ask・waiting／次のテキ�
   assert.equal(t.lastRow, 2);
   assert.equal(t.cell(2, 2), 'Ug1'); assert.equal(t.cell(2, 3), '表示名 Ug1'); assert.equal(t.cell(2, 4), '株式会社テスト 代表 太郎'); assert.match(t.cell(2, 1), /^\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}:\d{2}$/);
   assert.equal(env.props.get('greet:Ug1'), 'done');
-  assert.equal(env.replies()[1].messages[0].text, 'ありがとうございます。' + LINK);
+  assert.equal(env.replies()[1].messages[0].text, THANKS);
   hook(env, [msgEv('Ug1', '応募フォーム', 'e3')]);
-  assert.equal(env.replies()[2].messages[0].text, LINK);
+  assert.equal(env.replies()[2].messages[0].text, GUIDE);
   assert.equal(t.lastRow, 2, '行は増えない'); assert.equal(env.props.get('greet:Ug1'), 'done');
   hook(env, [msgEv('Ug1', 'ふつうの質問です', 'e4')]);
   assert.equal(env.replies().length, 3, '名乗り済みの普通の文は何もしない'); assert.equal(t.lastRow, 2);
@@ -1087,7 +1089,7 @@ test('名乗りの文から店舗名・代表者名を AI で抜き出して「�
   // AI が失敗しても返信は届き、列は空欄
   env.behavior.ai = () => ({ status: 529 });
   hook(env, [msgEv('Ua2', '応募フォーム', 'n3'), msgEv('Ua2', '焼きそば屋 佐藤', 'n4')]);
-  assert.equal(t.cell(3, 4), '焼きそば屋 佐藤'); assert.equal(t.cell(3, 5), ''); assert.equal(env.replies().at(-1).messages[0].text, 'ありがとうございます。' + LINK);
+  assert.equal(t.cell(3, 4), '焼きそば屋 佐藤'); assert.equal(t.cell(3, 5), ''); assert.equal(env.replies().at(-1).messages[0].text, THANKS);
   // 鍵が無ければ AI を呼ばない
   env.props.delete('ANTHROPIC_API_KEY'); sent = null;
   env.behavior.ai = (body, headers) => { sent = { body, headers }; return { status: 200, input: { store: 'x', rep: 'y' } }; };
@@ -1098,6 +1100,53 @@ test('名乗りの文から店舗名・代表者名を AI で抜き出して「�
   env.behavior.ai = () => { t.getRange(5, 2).setValue('Uother'); return { status: 200, input: { store: 'z', rep: 'w' } }; };
   hook(env, [msgEv('Ua4', '応募フォーム', 'n7'), msgEv('Ua4', 'クレープ 高橋', 'n8')]);
   assert.equal(t.cell(5, 5), ''); assert.equal(t.cell(5, 6), '');
+});
+
+test('ボタンを押さずに店舗名と代表者名を送った人にも案内を返す（質問入り・片方だけ・文に無い名前・AI 失敗・鍵なし・友だちでない・応募済みは何もしない）', () => {
+  const env = makeEnv();
+  env.props.set('ANTHROPIC_API_KEY', 'sk-test');
+  let calls = 0, out = { store: 'おいしい食堂', rep: '山田太郎', introOnly: true };
+  env.behavior.ai = () => { calls++; return { status: 200, input: out }; };
+  const t = greetTab(env);
+  const text = 'おいしい食堂\n山田　太郎\n\nです。よろしくお願いいたします。';
+  hook(env, [msgEv('Ui1', text, 'i1')]);
+  assert.deepEqual(env.replies().map((r) => r.messages[0].text), [THANKS]);
+  assert.equal(env.props.get('greet:Ui1'), 'done'); assert.equal(t.lastRow, 2);
+  assert.deepEqual([2, 4, 5, 6].map((c) => t.cell(2, c)), ['Ui1', text, 'おいしい食堂', '山田太郎']);
+  assert.equal(calls, 1, 'AI は1回だけ');
+  hook(env, [msgEv('Ui1', text, 'i1'), msgEv('Ui1', text, 'i2')]); // 再送・もう一度送っても返さない
+  assert.equal(calls, 1); assert.equal(t.lastRow, 2); assert.equal(env.replies().length, 1);
+  hook(env, [msgEv('Ui1', '応募フォーム', 'i3')]);
+  assert.equal(env.replies()[1].messages[0].text, GUIDE, '続けてボタンを押しても聞き直さない');
+  const silent = (uid, body, why) => {
+    hook(env, [msgEv(uid, body, 'q-' + uid)]);
+    assert.equal(env.replies().length, 2, why); assert.equal(t.lastRow, 2, why); assert.ok(!env.props.has('greet:' + uid), why);
+  };
+  out = { store: 'おいしい食堂', rep: '山田', introOnly: false }; silent('Ui2', 'おいしい食堂の山田です。火は使えますか？', '質問入り');
+  out = { store: 'おいしい食堂', rep: '', introOnly: true }; silent('Ui3', 'おいしい食堂です', '店舗名だけ');
+  out = { store: '', rep: '山田', introOnly: true }; silent('Ui4', '山田です', '氏名だけ');
+  out = { store: '架空の店', rep: '山田', introOnly: true }; silent('Ui5', '山田です。お世話になります', '文に無い名前');
+  out = { store: 'おいしい食堂', rep: '山田' }; silent('Ui6', 'おいしい食堂 山田', 'introOnly が無い');
+  env.behavior.ai = () => ({ status: 529 }); silent('Ui7', 'おいしい食堂 山田', 'AI 失敗');
+  calls = 0; env.behavior.ai = () => { calls++; return { status: 200, input: { store: 'おいしい食堂', rep: '山田', introOnly: true } }; };
+  const prof = env.behavior.profile;
+  env.behavior.profile = () => ({ status: 404 }); silent('Ui8', 'おいしい食堂 山田', '友だちでない');
+  env.behavior.profile = prof;
+  env.props.set('applied:Ui9', 'x'); silent('Ui9', 'おいしい食堂 山田', '応募済み');
+  env.props.delete('ANTHROPIC_API_KEY'); silent('Ui10', 'おいしい食堂 山田', '鍵なし');
+  assert.equal(calls, 0, '友だちでない・応募済み・鍵なしでは AI を呼ばない');
+});
+
+test('AI を待つ間に状態が変わったとき：ボタンが押されたら名乗りとして受ける・先に済んでいたら二重に書かない', () => {
+  const env = makeEnv();
+  env.props.set('ANTHROPIC_API_KEY', 'sk-test');
+  const t = greetTab(env);
+  env.behavior.ai = () => { env.props.set('greet:Uj1', 'waiting'); return { status: 200, input: { store: '食堂', rep: '山田', introOnly: true } }; };
+  hook(env, [msgEv('Uj1', '食堂 山田', 'j1')]);
+  assert.equal(env.props.get('greet:Uj1'), 'done'); assert.equal(t.lastRow, 2); assert.equal(env.replies().length, 1);
+  env.behavior.ai = () => { env.props.set('greet:Uj2', 'done'); return { status: 200, input: { store: '食堂', rep: '山田', introOnly: true } }; };
+  hook(env, [msgEv('Uj2', '食堂 山田', 'j2')]);
+  assert.equal(t.lastRow, 2); assert.equal(env.replies().length, 1);
 });
 
 test('Webhook：応募済みの人の「応募フォーム」→ 案内だけ（状態も行も作らない）', () => {
