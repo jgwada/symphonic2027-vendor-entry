@@ -168,11 +168,14 @@ function wait(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
 
 /* ===== LIFF / API（本物とにせ物） ===== */
 function mockLiff() {
+  let mockLoggedOut = false;
   return {
     init: function () { return Promise.resolve(); },
     isLoggedIn: function () { return true; },
+    logout: function () { mockLoggedOut = true; },
     login: function (o) {
-      try { sessionStorage.setItem('ss27_mock_relogin', '1'); } catch (e) { /* 何もしない */ }
+      // 本物と同じく、logout で消してからでないと新しいトークンに替わらない
+      try { if (mockLoggedOut) sessionStorage.setItem('ss27_mock_relogin', '1'); } catch (e) { /* 何もしない */ }
       location.href = (o && o.redirectUri) || location.href;
     },
     getDecodedIDToken: function () {
@@ -217,7 +220,10 @@ function mockApi(p) {
   return wait(250).then(async function () {
     let relogged = false;
     try { relogged = !!sessionStorage.getItem('ss27_mock_relogin'); } catch (e) { /* 何もしない */ }
-    if (params.get('expired') === '1' && !relogged && (p.action === 'submit' || p.action === 'upload')) {
+    // expired=1：送信・アップロードだけ期限切れ／expired=status：開いた時点で期限切れ（noRefresh=1 を足すと、ログインし直しても直らない）
+    const expiredNow = params.get('expired') === '1' ? !relogged && (p.action === 'submit' || p.action === 'upload')
+      : params.get('expired') === 'status' && (!relogged || params.get('noRefresh') === '1');
+    if (expiredNow) {
       return { ok: false, error: 'unauthorized', message: '本人確認に失敗しました。このページを開き直してください。' };
     }
     if (p.action === 'status') {
@@ -280,9 +286,17 @@ function currentSub() {
   } catch (e) { return ''; }
 }
 const RELOGIN_AT_KEY = 'ss27_relogin_at';
-/** 2分以内にログインし直したばかりか（端末の時計ずれで無限に開き直さないため） */
+/** 2分以内にログインし直したばかりか（端末の時計ずれで無限に開き直さないため）。LIFF を開き直すと sessionStorage は引き継がれないことがあるので localStorage に置く */
 function reloginRecently() {
-  try { return Date.now() - parseInt(sessionStorage.getItem(RELOGIN_AT_KEY) || '0', 10) < 120000; } catch (e) { return false; }
+  try { return Date.now() - parseInt(localStorage.getItem(RELOGIN_AT_KEY) || '0', 10) < 120000; } catch (e) { return false; }
+}
+/** ログインし直した時刻を残す。読み戻して確かめ、残せなければ false */
+function markRelogin() {
+  try {
+    const now = String(Date.now());
+    localStorage.setItem(RELOGIN_AT_KEY, now);
+    return localStorage.getItem(RELOGIN_AT_KEY) === now;
+  } catch (e) { return false; }
 }
 function saveDraft() {
   try {
@@ -307,11 +321,23 @@ function restoreDraft() {
   applyVisibility();
 }
 function relogin() {
-  saveDraft();
-  try { sessionStorage.setItem(RELOGIN_AT_KEY, String(Date.now())); } catch (e) { /* 何もしない */ }
-  // LINE アプリの中では liff.login() が使えないので、LIFF を開き直して新しい IDトークンをもらう
-  if (L.isInClient && L.isInClient()) { location.href = 'https://liff.line.me/' + LIFF_ID; return; }
+  saveDraft(); // logout より先（logout のあとは本人の sub が読めず、戻ったときに復元できない）
+  markRelogin();
+  renewLogin();
+}
+/** 新しい IDトークンをもらいに行く。LIFF SDK は古いトークンが残っていると新しいものを保存しないので、必ず先に logout で消す */
+function renewLogin() {
+  const inClient = !!(L.isInClient && L.isInClient());
+  L.logout();
+  // LINE アプリの中では liff.login() が使えないので、LIFF を開き直す
+  if (inClient) { location.href = 'https://liff.line.me/' + LIFF_ID; return; }
   L.login({ redirectUri: location.href });
+}
+/** 開いた時点で期限切れだったとき用。フォームをまだ描いていないので saveDraft はしない（前の退避を空で上書きしないため）。時刻を残せない端末では、無限に開き直さないよう何もしない */
+function reloginAtBoot() {
+  if (reloginRecently() || !markRelogin()) return false;
+  renewLogin();
+  return true;
 }
 /** 残り5分未満なら退避してログインし直す。false のときは呼び出し側は送らずに戻る。 */
 function ensureFresh() {
@@ -347,6 +373,7 @@ async function boot() {
     const st = await api('status');
     clearTimeout(timer);
     if (!st || !st.ok) {
+      if (st && st.error === 'unauthorized' && reloginAtBoot()) { showMsg('ログインし直しています...'); return; }
       const msg = st && st.error !== 'unauthorized' && st.message ? st.message : '読み込みに失敗しました。開き直してください';
       showMsg(msg, '段階：status');
       return;

@@ -1022,7 +1022,14 @@ test('巻き戻しのあとにも flush する（失敗は握る）／元が数�
 test('index.html（再点検）：2分以内の再ログインはしない・下書きに sub・status の文言の出し分け', () => {
   const script = [...HTML.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1])[0];
   assert.ok(script.includes("RELOGIN_AT_KEY = 'ss27_relogin_at'") && script.includes('< 120000'));
-  assert.ok(/function relogin\(\) \{\s*saveDraft\(\);\s*try \{ sessionStorage\.setItem\(RELOGIN_AT_KEY/.test(script));
+  assert.ok(/function relogin\(\) \{\s*saveDraft\(\);[^\n]*\n\s*markRelogin\(\);\s*renewLogin\(\);\s*\}/.test(script), '退避 → 時刻 → ログインし直し');
+  // SDK は古いトークンが残っていると新しいものを保存しない。logout は開き直し・login のどちらよりも先
+  assert.ok(/function renewLogin\(\) \{\s*const inClient = [^\n]*\n\s*L\.logout\(\);[\s\S]*?if \(inClient\) \{ location\.href = [^\n]*\n\s*L\.login\(\{ redirectUri: location\.href \}\);\s*\}/.test(script), 'logout が先');
+  // 開いた時点の期限切れ：自動は1回だけ・時刻を残せなければしない・saveDraft はしない
+  assert.ok(/function reloginAtBoot\(\) \{\s*if \(reloginRecently\(\) \|\| !markRelogin\(\)\) return false;\s*renewLogin\(\);\s*return true;\s*\}/.test(script), 'reloginAtBoot');
+  assert.ok(script.includes("if (st && st.error === 'unauthorized' && reloginAtBoot()) {"), 'status の unauthorized');
+  assert.ok(/function markRelogin\(\) \{[\s\S]*?localStorage\.setItem\(RELOGIN_AT_KEY, now\);\s*return localStorage\.getItem\(RELOGIN_AT_KEY\) === now;/.test(script), '読み戻して確かめる');
+  assert.ok(script.includes("localStorage.getItem(RELOGIN_AT_KEY) || '0'") && !script.includes('sessionStorage.setItem(RELOGIN_AT_KEY'));
   assert.ok(/if \(reloginRecently\(\)\) return true;[\s\S]*?relogin\(\); return false;/.test(script), 'ensureFresh');
   assert.ok(script.includes("action !== 'status' && !reloginRecently()"), 'api の unauthorized');
   assert.ok(script.includes('sub: currentSub()') && script.includes("(d.sub || '') !== currentSub()"));
